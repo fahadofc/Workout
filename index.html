@@ -2304,7 +2304,7 @@ function renderToday(){
   const backupWarn=!p.lastBackup||(Date.now()-new Date(p.lastBackup))>30*864e5;
   let html="";
   if(!S.onboarded){
-    html+='<div class="card" style="border:1px solid rgba(163,230,53,.4)"><div style="margin:2px 0 14px">'+brandHTML("full")+'</div><span class="tag">Welcome to RepBite — 1-minute setup</span>'
+    html+='<div class="card" style="border:1px solid rgba(163,230,53,.4)"><span class="tag">Welcome to RepBite — 1-minute setup</span>'
      +'<h1>Hi '+esc(p.profile.name)+", your plan is loaded.</h1>"
      +'<p>Starting profile: <strong>'+p.profile.age+" yrs · "+fmtH(p.profile.heightCm)+" · "+fmtW(p.profile.weightKg)
      +" · waist "+p.profile.waistIn+'"</strong>, goal <strong>'+fmtW(p.profile.goalKg)+" by "+fmtDate(p.profile.goalDate)+'</strong>.</p>'
