@@ -1,11 +1,12 @@
 {
-  "name": "Abdul Fitness",
-  "short_name": "Fitness",
+  "name": "RepBite \u2014 by Fahad",
+  "short_name": "RepBite",
+  "description": "RepBite by Fahad: track calories, meals, workouts, water, sleep and progress toward your weight goal.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#000000",
-  "theme_color": "#000000",
+  "background_color": "#0A1628",
+  "theme_color": "#0A1628",
   "icons": [
     {
       "src": "icon-192.png",
