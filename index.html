@@ -3043,21 +3043,152 @@ const ACTIVITIES=[
 function activityByName(n){return ACTIVITIES.find(a=>a[0]===n)||null}
 function burnKcal(met,mins){return r0(met*(P().profile.weightKg||70)*(mins/60))}
 function dayBurn(date){return (peekLog(date).activities||[]).reduce((a,x)=>a+(x.kcal||0),0)}
+/* ---------- Auto burn from ticked exercises ----------
+   Ticking sets done (Schedule sheet, Guided workout, Voice log) or
+   "Mark this day done" adds ONE keyed auto entry per exercise per date
+   to that day's activities, so it flows into Today/Home Burned, Net and
+   Remaining and the Progress weekly burn like a manual activity.
+   Estimate = MET (by exercise type) × body weight × planned time,
+   where planned time = sets done × (reps work time + rest). Partial
+   sets count partially; unticking reduces/removes the entry. */
+function resolveEx(ex){const lib=findExercise(ex.name);
+  return {...lib,...ex,type:ex.type||lib.type||"Strength"}}
+function exBurnMET(ex){
+  const n=(ex.name||"").toLowerCase(),t=ex.type||"Strength";
+  if(t==="Cardio"){
+    if(/jump|skipping/.test(n))return 11.0;
+    if(/burpee|hiit/.test(n))return 8.0;
+    if(/stair/.test(n))return 8.8;
+    if(/row/.test(n))return 7.0;
+    if(/bike|cycl/.test(n))return 6.0;
+    if(/elliptical/.test(n))return 5.0;
+    if(/incline|treadmill/.test(n))return 5.5;
+    if(/walk/.test(n))return 4.3;
+    return 6.0;
+  }
+  if(t==="Core")return 3.5;
+  if(/mobility|posture|stretch/i.test(t))return 2.3;
+  return 5.0; /* Strength — same MET as "Weight training" above */
+}
+function exWorkSec(ex){
+  const reps=String(ex.reps||"10").toLowerCase();
+  const nums=(reps.match(/\d+(?:\.\d+)?/g)||[]).map(Number);
+  const side=/per side/.test(reps)?2:1;
+  const mid=nums.length>1?(nums[0]+nums[1])/2:(nums[0]||10);
+  if(/before form breaks/.test(reps))return 30; /* ≈10 reps × 3 s */
+  const hold=reps.match(/(\d+(?:\.\d+)?)-sec holds/);
+  if(hold)return mid*side*parseFloat(hold[1]);
+  if(/min/.test(reps))return clamp(mid,1,90)*60;
+  if(/sec/.test(reps))return clamp(mid,5,300)*side;
+  return clamp(mid,1,40)*side*3; /* ≈3 s per controlled rep */
+}
+function exBurnEstimate(ex,setsDone){
+  const planned=clamp(Math.round(ex.sets||3),1,10);
+  const done=clamp(Math.round(setsDone||0),0,planned);
+  const met=exBurnMET(ex);
+  const perSetSec=exWorkSec(ex)+clamp(ex.rest==null?60:ex.rest,0,300);
+  const mins=clamp(done*perSetSec/60,0,90);
+  return {planned:planned,done:done,met:met,
+    mins:Math.round(mins*10)/10,
+    kcal:done?Math.max(1,burnKcal(met,mins)):0};
+}
+function fmtMins(m){return String(Math.round(m*10)/10).replace(/\.0$/,"")}
+function exBurnKey(date,name){return "exburn|"+date+"|"+name}
+function syncExerciseBurn(date,ex){
+  if(!date||!ex||!ex.name)return false;
+  const merged=resolveEx(ex),log=dayLog(date);
+  const ticked=(log.sets[merged.name]||[]).filter(Boolean).length;
+  const est=exBurnEstimate(merged,ticked);
+  const key=exBurnKey(date,merged.name);
+  const idx=log.activities.findIndex(a=>a&&a.exKey===key);
+  if(!est.done||!est.kcal){
+    if(idx>=0){log.activities.splice(idx,1);return true}
+    return false;
+  }
+  const entry={name:merged.name,mins:est.mins,kcal:est.kcal,met:est.met,
+    auto:true,exKey:key,setsDone:est.done,setsTotal:est.planned};
+  if(idx>=0){
+    if(JSON.stringify(log.activities[idx])===JSON.stringify(entry))return false;
+    log.activities[idx]=entry;return true;
+  }
+  log.activities.push(entry);return true;
+}
+function syncDayExerciseBurn(date){
+  if(!P().logs[date])return false;
+  const log=dayLog(date);
+  const plan=(P().schedule[dowMon(date)]||{exercises:[]}).exercises||[];
+  const names=new Set(plan.map(e=>e.name));
+  Object.keys(log.sets||{}).forEach(n=>names.add(n));
+  (log.activities||[]).forEach(a=>{if(a&&a.auto)names.add(a.name)});
+  let changed=false;
+  names.forEach(n=>{
+    const ex=plan.find(e=>e.name===n)||{name:n};
+    if(syncExerciseBurn(date,ex))changed=true;
+  });
+  return changed;
+}
+/* On load: exercises already ticked today (or a day already marked
+   done before auto burn existed) get their burn backfilled once —
+   the keyed entry makes repeat loads a no-op, never a duplicate. */
+function backfillTodayExerciseBurn(){
+  const date=todayStr();
+  if(!P().logs[date])return false;
+  const log=dayLog(date);
+  const plan=(P().schedule[dowMon(date)]||{exercises:[]}).exercises||[];
+  let changed=false;
+  /* Legacy day marked done before auto burn existed: fill its sets
+     ONCE (dayDonePrev is the marker). Later loads must never re-tick
+     a set the user deliberately unticked after marking the day done. */
+  if(log.workoutDone&&plan.length&&!log.dayDonePrev){
+    log.dayDonePrev={};
+    plan.forEach(e=>{
+      log.dayDonePrev[e.name]=[...(log.sets[e.name]||[])];
+      log.sets[e.name]=Array.from({length:e.sets||3},()=>true);
+    });
+    changed=true;
+  }
+  if(syncDayExerciseBurn(date))changed=true;
+  return changed;
+}
+function exBurnTagHTML(ex,date){
+  const ticked=(peekLog(date).sets[ex.name]||[]).filter(Boolean).length;
+  if(!ticked)return "";
+  const est=exBurnEstimate(resolveEx(ex),ticked);
+  return ' <span class="tag" style="color:#FDBA74;background:rgba(249,115,22,.14)">🔥 ~'
+    +est.kcal+' kcal</span>';
+}
+function exBurnLineHTML(ex,date){
+  const ticked=(peekLog(date).sets[ex.name]||[]).filter(Boolean).length;
+  const est=exBurnEstimate(resolveEx(ex),ticked);
+  if(est.done)return '🔥 <strong>~'+est.kcal+' kcal burned</strong> (estimate · '
+    +est.done+'/'+est.planned+' sets · ~'+fmtMins(est.mins)
+    +' min) — counted in <strong>Burned</strong> on Home. Untick a set to reduce it.';
+  const full=exBurnEstimate(resolveEx(ex),est.planned);
+  return 'Tick a set done and its estimated burn is added to <strong>Burned</strong> on Home automatically — all '
+    +est.planned+' sets ≈ <strong>~'+full.kcal+' kcal</strong>.';
+}
 let sheetActivity=null, activityDate=null;
 function activityCardHTML(date){
   const log=peekLog(date),acts=log.activities||[],burn=dayBurn(date);
   const isToday=date===todayStr();
-  const suggest=isToday&&log.workoutDone&&!acts.some(a=>a.name==="Weight training");
+  const suggest=isToday&&log.workoutDone&&!acts.some(a=>a.name==="Weight training")
+   &&!acts.some(a=>a.auto); /* auto exercise burn already counts the workout */
   const wk=burnKcal(5.0,45);
   return '<div class="card glowtile"><div class="spread"><h2 class="hicon">'+iconChip("flame",BURN_COL)
    +'Calories burned'+(isToday?" today":"")+'</h2><span class="tag" style="color:#FDBA74;background:rgba(249,115,22,.14)">'
    +burn.toLocaleString()+' kcal</span></div>'
-   +(acts.length?acts.map((a,i)=>{const meta=activityByName(a.name);
-       return '<div class="burnrow">'+iconChip(meta?meta[2]:"flame",meta?meta[3]:BURN_COL)
-       +'<span class="grow"><strong>'+esc(a.name)+'</strong><br><span class="small muted">'+a.mins+' min</span></span>'
-       +'<strong style="color:#FDBA74">'+a.kcal.toLocaleString()+' kcal</strong>'
-       +'<button class="btn small ghost" data-action="activity-del" data-date="'+date+'" data-i="'+i+'" aria-label="Remove '+esc(a.name)+'">✕</button></div>'}).join("")
-     :'<p class="small muted" style="margin-top:0">Running, cycling, badminton, house work — log any activity and its burn is added back to '
+   +(acts.length?acts.map((a,i)=>{const meta=a.auto?null:activityByName(a.name);
+       return '<div class="burnrow">'+iconChip(a.auto?"dumbbell":(meta?meta[2]:"flame"),a.auto?"#FFB300":(meta?meta[3]:BURN_COL))
+       +'<span class="grow"><strong>'+esc(a.name)+'</strong><br><span class="small muted">'
+       +(a.auto?'auto · from workout · '+(a.setsDone||"")+'/'+(a.setsTotal||"")+' sets · ~'+fmtMins(a.mins||0)+' min · untick the exercise to remove'
+               :a.mins+' min')
+       +'</span></span>'
+       +'<strong style="color:#FDBA74">'+(a.auto?"~":"")+a.kcal.toLocaleString()+' kcal</strong>'
+       +(a.auto?'<span class="tag" style="color:#FDBA74;background:rgba(249,115,22,.14)">auto</span>'
+               :'<button class="btn small ghost" data-action="activity-del" data-date="'+date+'" data-i="'+i+'" aria-label="Remove '+esc(a.name)+'">✕</button>')
+       +'</div>'}).join("")
+     :'<p class="small muted" style="margin-top:0">Tick exercises done in Schedule and their estimated burn appears here automatically. '
+       +'Running, cycling, badminton, house work — log any other activity and its burn is added back to '
        +(isToday?"today's":"that day's")+' calorie budget.</p>')
    +(suggest?'<button class="chip" style="margin:4px 0 10px" data-action="activity-quick-workout">＋ Log today\'s workout burn · 45 min ≈ '+wk+' kcal</button>':"")
    +'<button class="btn primary" style="width:100%" data-action="activity-open" data-date="'+date+'">＋ Log activity</button></div>';
@@ -3754,7 +3885,7 @@ function renderToday(){
   /* Workout + meals at a glance */
   html+='<div class="grid two"><div class="card"><div class="spread"><h2 class="hicon">'+iconChip("dumbbell",COL.cal)+'Today: '+esc(day.title)+'</h2><span class="tag amber">'+esc(displayDayTime(day))+'</span></div>'
    +(day.exercises.length?'<ul class="list">'+day.exercises.map(e=>'<li>'
-     +exRowHTML(e.name,e.sets+" × "+esc(e.reps)+(e.rest?" · rest "+e.rest+"s":"")+modeSuffix(e),dowMon(date),true,coachTagHTML(e.name,e.reps)+modeTag(e))
+     +exRowHTML(e.name,e.sets+" × "+esc(e.reps)+(e.rest?" · rest "+e.rest+"s":"")+modeSuffix(e),dowMon(date),true,coachTagHTML(e.name,e.reps)+modeTag(e)+exBurnTagHTML(e,date))
      +'</li>').join("")+"</ul>"
      :'<div class="emptyplan"><strong>No exercises selected for today yet.</strong><span>Choose your own exercises by muscle — nothing is preloaded.</span><button class="btn primary" data-action="edit-schedule-open" data-day="'+dowMon(date)+'">Edit schedule</button></div>')
    +warmupHTML(day)
@@ -4559,7 +4690,7 @@ function renderSchedule(){
         return '<li>'+exRowHTML(e.name,
           e.sets+" × "+esc(e.reps)+(e.rest?" · rest "+e.rest+"s":"")
           +" · "+esc((e.primary||[]).join(", "))+modeSuffix(e),schedDay,true,
-          done?' <span class="tag">'+done+"/"+e.sets+' sets ✓</span>':"")
+          done?' <span class="tag">'+done+"/"+e.sets+' sets ✓</span>'+exBurnTagHTML(e,date):"")
           +'</li>'}).join("")+"</ul>";
     } else html+='<div class="emptyplan"><span class="emptyicon">'+iconSvg("dumbbell",26)+'</span><strong>No exercises selected for '+esc(day.day)+' yet</strong><span>Pick exercises by muscle group, then set your sets, reps and rest with simple buttons.</span><button class="btn primary" data-action="edit-schedule-open" data-day="'+schedDay+'">Edit schedule</button></div>';
     html+=warmupHTML(day);
@@ -4904,7 +5035,7 @@ function renderProgress(){
    +burnDays.map(x=>'<div class="bcol"><span class="bval">'+(x.burn?x.burn:"")+'</span>'
      +'<div class="bbar" style="height:'+Math.max(4,Math.round(x.burn/burnMax*72))+'px" title="'+esc(fmtDate(x.d))+": "+x.burn+' kcal"></div>'
      +'<span class="bday">'+esc(x.label)+'</span></div>').join("")
-   +'</div><p class="small muted">Log activities on Today (running, cycling, sports, house work…) and each day\'s burn is added back to that day\'s calorie budget.</p></div>';
+   +'</div><p class="small muted">Ticking exercises done in Schedule adds their estimated burn automatically; logging activities on Today (running, cycling, sports, house work…) adds more. Each day\'s burn is added back to that day\'s calorie budget.</p></div>';
   html+='<div class="card"><div class="spread"><h2>Weight &amp; waist history</h2>'
    +'<div class="seg small" role="group" aria-label="Chart range">'
    +[["week","Week"],["month","Month"],["all","All time"]].map(r=>'<button data-action="chart-range" data-r="'+r[0]+'" aria-pressed="'+(chartRange===r[0])+'">'+r[1]+"</button>").join("")
@@ -5207,6 +5338,7 @@ function importBackup(txt){
     migrateSeedMeals();(S.profiles||[]).forEach(ensureProfileShape);
     (S.profiles||[]).forEach(p=>{if(p.targets&&p.targets.deficit==null)
       p.targets.deficit=(p.targets.maintenance||0)-(p.targets.kcal||0)});
+    backfillTodayExerciseBurn();
     save();applyTheme();renderAll();toast("Backup imported");
   }catch(e){toast("That file doesn't look like a RepBite backup","warn")}
 }
@@ -5358,6 +5490,7 @@ function openExercise(name,dayIdx,keepSide,keepInputs){
    /* 4 · strength log (weight / reps / Log set) + set checklist */
    +strengthHTML(name)
    +'<h3>Sets — '+esc(fmtDate(date))+'</h3>'
+   +'<p class="small muted" id="ex-burn-line" style="margin-top:0">'+exBurnLineHTML(e,date)+'</p>'
    +Array.from({length:e.sets||3},(_,i)=>'<label class="check'+(setsDone[i]?" done":"")+'"><input type="checkbox" data-set-check="'+i+'" '+(setsDone[i]?"checked":"")+'>'
      +'<span class="ctext">Set '+(i+1)+" — "+esc(e.reps||"")+'</span></label>').join("")
    /* 5 · muscles worked last */
@@ -5367,14 +5500,21 @@ function openExercise(name,dayIdx,keepSide,keepInputs){
    +'<br><span class="muted">Secondary: '+esc(e.secondary.join(", ")||"—")+'</span></p></div>');
   $$("[data-set-check]").forEach(cb=>cb.addEventListener("change",()=>{
     const l=dayLog(date);if(!l.sets[name])l.sets[name]=[];
-    l.sets[name][+cb.dataset.setCheck]=cb.checked;save();
+    l.sets[name][+cb.dataset.setCheck]=cb.checked;
+    syncExerciseBurn(date,e);save();renderAll(true);
     cb.closest(".check").classList.toggle("done",cb.checked);
-    if(l.sets[name].filter(Boolean).length>=(e.sets||3))toast("All sets done — nice work 💪");
+    const bl=document.getElementById("ex-burn-line");
+    if(bl)bl.innerHTML=exBurnLineHTML(e,date);
+    const ticked=l.sets[name].filter(Boolean).length;
+    if(ticked>=(e.sets||3)){
+      const est=exBurnEstimate(resolveEx(e),ticked);
+      toast("All sets done — ~"+est.kcal+" kcal burned 🔥 counted on Home");
+    }
   }));
   const planReps=document.getElementById("plan-reps");
   if(planReps)planReps.addEventListener("change",()=>{
     const ex=P().schedule[sheetExercise.dayIdx].exercises.find(x=>x.name===name);
-    if(ex){ex.reps=planReps.value;save();renderAll(true);
+    if(ex){ex.reps=planReps.value;syncExerciseBurn(date,ex);save();renderAll(true);
       openExercise(name,sheetExercise.dayIdx,true);toast("Saved · "+name+" reps "+planReps.value)}});
   if(keepW&&document.getElementById("sl-weight"))document.getElementById("sl-weight").value=keepW;
   if(keepR&&document.getElementById("sl-reps"))document.getElementById("sl-reps").value=keepR;
@@ -6207,6 +6347,8 @@ document.addEventListener("click",e=>{
       sheetActivity=null;save();closeSheet();renderAll(true);glowPulse();
       toast("Added · "+meta[0]+" · "+kcal.toLocaleString()+" kcal");break}
     case "activity-del":{const l=dayLog(el.dataset.date);
+      const target=(l.activities||[])[+el.dataset.i];
+      if(target&&target.auto){toast("Auto burn — untick the exercise in Schedule to remove it","warn");break}
       const gone=(l.activities||[]).splice(+el.dataset.i,1)[0];
       save();renderAll(true);toast("Removed · "+(gone?gone.name:"activity"));break}
     case "activity-quick-workout":{const kcal=burnKcal(5.0,45);
@@ -6272,8 +6414,28 @@ document.addEventListener("click",e=>{
       if(l.steps>=p.targets.steps)l.habits.steps=true;
       if(l.sleepH>=p.targets.sleepH)l.habits.sleep=true;
       save();renderAll(true);toast("Saved");break}
-    case "toggle-workout":{const l=dayLog(el.dataset.date);l.workoutDone=!l.workoutDone;save();renderAll(true);
-      if(l.workoutDone)celebrate("Workout done · nice work 🏋️");break}
+    case "toggle-workout":{const date=el.dataset.date,l=dayLog(date);
+      const plan=(p.schedule[dowMon(date)]||{exercises:[]}).exercises||[];
+      if(!l.workoutDone){
+        l.workoutDone=true;
+        /* Remember what was already ticked so undo restores exactly that */
+        if(!l.dayDonePrev){l.dayDonePrev={};
+          plan.forEach(e=>{l.dayDonePrev[e.name]=[...(l.sets[e.name]||[])]})}
+        plan.forEach(e=>{l.sets[e.name]=Array.from({length:e.sets||3},()=>true)});
+      }else{
+        l.workoutDone=false;
+        const prev=l.dayDonePrev||{};
+        plan.forEach(e=>{l.sets[e.name]=prev[e.name]?[...prev[e.name]]:[]});
+        delete l.dayDonePrev;
+      }
+      syncDayExerciseBurn(date);
+      save();renderAll(true);
+      if(l.workoutDone){
+        const burn=dayBurn(date);
+        celebrate(burn?"Workout done · ~"+burn.toLocaleString()+" kcal burned 🔥"
+                      :"Workout done · nice work 🏋️");
+      }
+      break}
     /* Food log */
     case "log-date":logDate=addDays(logDate,+el.dataset.d);renderAll(true);break;
     case "food-cat":foodCat=el.dataset.cat;foodListState="preview";foodListAnimate=true;renderAll(true);break;
@@ -6409,6 +6571,7 @@ document.addEventListener("click",e=>{
     case "edit-schedule-save":{syncEditDraftFields();
       const day=JSON.parse(JSON.stringify(editDraft()));
       p.schedule[editDay]=day;delete editDrafts[editDay];
+      syncDayExerciseBurn(dateForDay(editDay));
       save();schedDay=editDay;closeSheet();renderAll(true);
       toast(day.day+" saved · "+day.exercises.length+" exercise"+(day.exercises.length===1?"":"s"));break}
     case "plan-step":{if(!sheetExercise)break;
@@ -6416,6 +6579,7 @@ document.addEventListener("click",e=>{
       const ex=day.exercises.find(x=>x.name===sheetExercise.name);if(!ex)break;
       if(el.dataset.kind==="sets")ex.sets=clamp(ex.sets+(+el.dataset.d),1,10);
       if(el.dataset.kind==="rest")ex.rest=clamp(ex.rest+(+el.dataset.d)*15,0,300);
+      syncExerciseBurn(dateForDay(sheetExercise.dayIdx),ex);
       save();renderAll(true);
       const sc=document.querySelector("#modalroot .sheet");
       const top=sc?sc.scrollTop:0;
@@ -6863,6 +7027,10 @@ function guidedSummaryHTML(g){
   const mins=Math.max(1,Math.round((Date.now()-g.startedAt)/60000));
   const volume=g.done.reduce((a,d)=>a+(d.weight||0)*(d.reps||0),0);
   const exCount=new Set(g.done.map(d=>d.name)).size;
+  const burnNames=new Set(g.done.map(d=>d.name));
+  const gBurn=(peekLog(g.date).activities||[])
+    .filter(a=>a.auto&&burnNames.has(a.name))
+    .reduce((a,x)=>a+(x.kcal||0),0);
   return '<div class="guidedrest"><div style="font-size:2.2rem" aria-hidden="true">🏆</div>'
    +'<h3 style="font-size:1.3rem">Workout complete</h3>'
    +'<div class="grid three" style="grid-template-columns:repeat(3,1fr)">'
@@ -6870,6 +7038,7 @@ function guidedSummaryHTML(g){
    +'<div class="stat"><b>'+exCount+'</b><span>exercises</span></div>'
    +'<div class="stat"><b>'+mins+' min</b><span>duration</span></div></div>'
    +(volume?'<p class="small muted">Total volume lifted: <strong>'+r0(volume).toLocaleString()+' kg</strong> (weight × reps, all sets).</p>':"")
+   +(gBurn?'<p>🔥 <strong>~'+gBurn.toLocaleString()+' kcal burned</strong> (estimate) — already counted in Burned on Today.</p>':"")
    +'<p class="small muted">Every set is saved in each exercise\'s strength log, and today is marked as workout done. Eat your protein, drink water, sleep well — that is where the progress happens.</p>'
    +'<button class="btn primary" style="width:100%;min-height:52px" data-action="guided-finish">Finish</button></div>';
 }
@@ -6887,6 +7056,8 @@ function guidedDone(){
   const log=dayLog(g.date);
   if(!log.sets[step.name])log.sets[step.name]=[];
   if(!step.drop)log.sets[step.name][step.setIdx]=true;
+  /* Same keyed auto entry as a Schedule tick — never a duplicate */
+  syncExerciseBurn(g.date,{name:step.name,sets:step.sets,reps:step.reps,rest:step.rest});
   g.done.push({name:step.name,weight:r1(weight),reps:reps,ts:Date.now()});
   const isLast=g.idx>=g.queue.length-1;
   if(isLast){g.idx=g.queue.length;g.phase="done";save();renderAll(true);guidedRender();celebrate("Workout complete — great work 🏋️");return}
@@ -6896,7 +7067,14 @@ function guidedDone(){
 }
 function guidedFinish(){
   const v=v27(),g=v.guidedDraft;
-  if(g){dayLog(g.date).workoutDone=true;v.guidedDraft=null;save()}
+  if(g){const log=dayLog(g.date);log.workoutDone=true;
+    /* Snapshot guided ticks so "Done — tap to undo" keeps the burn
+       for sets actually done instead of clearing them */
+    if(!log.dayDonePrev){log.dayDonePrev={};
+      ((P().schedule[dowMon(g.date)]||{exercises:[]}).exercises||[])
+        .forEach(e=>{log.dayDonePrev[e.name]=[...(log.sets[e.name]||[])]})}
+    syncDayExerciseBurn(g.date);
+    v.guidedDraft=null;save()}
   timerStop();closeSheet();renderAll(true);
   toast("✓ Workout saved — see it in Progress");
 }
@@ -8379,6 +8557,7 @@ function applyCloudData(data){
       if(p.targets&&p.targets.deficit==null)
         p.targets.deficit=(p.targets.maintenance||0)-(p.targets.kcal||0)});
     if(!S.profiles.find(p=>p.id===S.activeId))S.activeId=S.profiles[0].id;
+    backfillTodayExerciseBurn();
     saveLocalOnly();
   }finally{cloudApplying=false}
   applyTheme();renderAll(true);
@@ -9427,6 +9606,7 @@ function confirmVoiceSet(){
     let left=sets;
     for(let i=0;i<10&&left>0;i++)
       if(!log.sets[ex.name][i]){log.sets[ex.name][i]=true;left--}
+    syncExerciseBurn(todayStr(),day.exercises.find(e=>e.name===ex.name));
   }
   save();stopVoice();closeSheet();renderAll(true);
   toast("Set logged · "+ex.name+" · "+r1(weight)+" kg × "+reps
@@ -10541,7 +10721,9 @@ function restoreField(cap){
 })();
 
 /* ---------- Init ---------- */
-load();applyTheme();initLivingUI();
+load();
+if(backfillTodayExerciseBurn())save();
+applyTheme();initLivingUI();
 if(!maybeRenderTrainerView()){
   const bootLocked=checkLock();
   if(!bootLocked)renderAll();
