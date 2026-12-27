@@ -1,5 +1,5 @@
 /* Abdul Fitness service worker: keeps the app available offline after the first load. */
-const CACHE_VERSION = 'abdul-fitness-v36';
+const CACHE_VERSION = 'abdul-fitness-v42';
 const CORE_ASSETS = [
   './',
   './index.html',
